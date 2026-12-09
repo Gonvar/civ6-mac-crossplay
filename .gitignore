@@ -1,0 +1,6 @@
+build/
+civ6-eos-bridge
+*.o
+*.a
+*.log
+.DS_Store
