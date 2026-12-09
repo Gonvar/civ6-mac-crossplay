@@ -1359,16 +1359,18 @@ int main(int argc, char** argv) {
                     if (g_verbose && ev.packet && clen > 0) {
                         dump_hex("[ENet] connectPacket", ev.packet->data, clen);
                     }
-                    // Host connect sends 68B FNetPlayerID ("<PlayerName>@<SteamID>") + extraData;
-                    // non-host peer connect sends 4B sessionKey.
-                    // Build EOS NNOCeriF packet: 'F' + "NNOCeriF" + uint64 roomID + connectData
+                    // Host connect sends 68B FNetPlayerID ("<PlayerName>@<SteamID>") + extraData,
+                    // and EOS Host expects: 'F' + "NNOCeriF" + uint64 roomID + connectData.
+                    // Non-host peer connect sends 4B sessionKey, and EOS Peer expects EXACTLY 4 bytes
+                    // after "NNOCeriF" (NO roomID!): 'F' + "NNOCeriF" + 4B sessionKey.
                     size_t payloadLen = clen;
-                    size_t total = 1 + 8 + 8 + payloadLen;
+                    size_t headerExtra = slot->is_host ? 8 : 0;
+                    size_t total = 1 + 8 + headerExtra + payloadLen;
                     uint8_t* cbuf = calloc(1, total);
                     uint8_t* p = cbuf;
                     *p++ = 'F';
                     memcpy(p, "NNOCeriF", 8); p += 8;
-                    memcpy(p, &g_room_id, 8); p += 8;
+                    if (slot->is_host) { memcpy(p, &g_room_id, 8); p += 8; }
                     if (payloadLen > 0) { memcpy(p, ev.packet->data, payloadLen); p += payloadLen; }
                     // Proactively accept P2P with this peer right before sending NNOCeriF
                     EOS_P2P_SocketId aSock = { .ApiVersion = 1 };
@@ -1377,8 +1379,9 @@ int main(int argc, char** argv) {
                         .ApiVersion = 1, .LocalUserId = g_my_puid, .RemoteUserId = slot->puid, .SocketId = &aSock
                     };
                     pEOS_P2P_AcceptConnection(g_p2p, &aOpts2);
-                    printf("[EOS P2P:%s] Sending NNOCeriF to %s (roomID=%llu / 0x%llx, payload=%zu bytes, total=%zu)\n",
-                           slot->local_ip, slot->puid_str, (unsigned long long)g_room_id, (unsigned long long)g_room_id, payloadLen, total);
+                    printf("[EOS P2P:%s] Sending NNOCeriF to %s (is_host=%d, roomID=%llu, payload=%zu bytes, total=%zu)\n",
+                           slot->local_ip, slot->puid_str, slot->is_host,
+                           slot->is_host ? (unsigned long long)g_room_id : 0ULL, payloadLen, total);
                     EOS_EResult r = eos_send_raw(slot->puid, cbuf, (uint32_t)total);
                     printf("[EOS P2P:%s] NNOCeriF send result: %s\n", slot->local_ip, pEOS_EResult_ToString(r));
                     free(cbuf);
