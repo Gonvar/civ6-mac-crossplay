@@ -13,6 +13,9 @@
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <libproc.h>
+#include <spawn.h>
+#include <limits.h>
+#include <mach-o/dyld.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include "enet/enet.h"
 
@@ -262,6 +265,18 @@ typedef struct {
     const EOS_P2P_SocketId* SocketId;
 } EOS_P2P_CloseConnectionOptions;
 
+typedef struct { int32_t ApiVersion; } EOS_Connect_AddNotifyAuthExpirationOptions;
+typedef struct { void* ClientData; EOS_ProductUserId LocalUserId; } EOS_Connect_AuthExpirationCallbackInfo;
+typedef struct { int32_t ApiVersion; } EOS_Connect_AddNotifyLoginStatusChangedOptions;
+typedef struct {
+    void* ClientData;
+    EOS_ProductUserId LocalUserId;
+    int32_t PreviousStatus;   // EOS_ELoginStatus: 0 NotLoggedIn, 1 UsingLocalProfile, 2 LoggedIn
+    int32_t CurrentStatus;
+} EOS_Connect_LoginStatusChangedCallbackInfo;
+
+#define EOS_RESULT_INVALID_AUTH 4  // EOS_InvalidAuth
+
 // EOS function pointers
 static const char* (*pEOS_EResult_ToString)(EOS_EResult);
 static EOS_EResult (*pEOS_Initialize)(const EOS_InitializeOptions*);
@@ -300,6 +315,8 @@ static EOS_EResult (*pEOS_P2P_AcceptConnection)(EOS_HP2P, const EOS_P2P_AcceptCo
 static EOS_NotificationId (*pEOS_P2P_AddNotifyPeerConnectionRequest)(EOS_HP2P, const EOS_P2P_AddNotifyPeerConnectionRequestOptions*, void*, void (*)(const EOS_P2P_OnIncomingConnectionRequestInfo*));
 static EOS_NotificationId (*pEOS_P2P_AddNotifyPeerConnectionClosed)(EOS_HP2P, const EOS_P2P_AddNotifyPeerConnectionClosedOptions*, void*, void (*)(const EOS_P2P_OnRemoteConnectionClosedInfo*));
 static EOS_EResult (*pEOS_P2P_CloseConnection)(EOS_HP2P, const EOS_P2P_CloseConnectionOptions*);
+static EOS_NotificationId (*pEOS_Connect_AddNotifyAuthExpiration)(EOS_HConnect, const EOS_Connect_AddNotifyAuthExpirationOptions*, void*, void (*)(const EOS_Connect_AuthExpirationCallbackInfo*));
+static EOS_NotificationId (*pEOS_Connect_AddNotifyLoginStatusChanged)(EOS_HConnect, const EOS_Connect_AddNotifyLoginStatusChangedOptions*, void*, void (*)(const EOS_Connect_LoginStatusChangedCallbackInfo*));
 
 // ==================== FireWire / FLANLobby Constants ====================
 #define LAN_DISCOVERY_PORT 62900   // 0xF5B4
@@ -575,9 +592,29 @@ static uint32_t crc32_fxs(const char* s) {
 static void on_sig(int sig) { (void)sig; g_running = 0; }
 
 static void on_eos_log(const EOS_LogMessage* msg) {
-    if (msg->Level <= 300) {
-        fprintf(stderr, "[EOS:%d:%s] %s\n", msg->Level, msg->Category ? msg->Category : "?", msg->Message ? msg->Message : "?");
+    // EOS repeats the same error every tick when something is wrong (e.g. an expired
+    // session), which used to flood the terminal. Collapse identical consecutive lines.
+    static char last[512] = {0};
+    static unsigned long repeats = 0;
+    static double last_summary = 0.0;
+    if (msg->Level > 300) return;
+    char line[512];
+    snprintf(line, sizeof(line), "[EOS:%d:%s] %s", msg->Level, msg->Category ? msg->Category : "?", msg->Message ? msg->Message : "?");
+    double now = now_sec();
+    if (strcmp(line, last) == 0) {
+        repeats++;
+        if (now - last_summary >= 10.0) {
+            fprintf(stderr, "%s (repeated %lu times)\n", last, repeats);
+            repeats = 0;
+            last_summary = now;
+        }
+        return;
     }
+    if (repeats) fprintf(stderr, "%s (repeated %lu times)\n", last, repeats);
+    repeats = 0;
+    last_summary = now;
+    strncpy(last, line, sizeof(last) - 1);
+    fprintf(stderr, "%s\n", line);
 }
 
 static void on_create_user(const EOS_Connect_CreateUserCallbackInfo* info) {
@@ -586,16 +623,200 @@ static void on_create_user(const EOS_Connect_CreateUserCallbackInfo* info) {
     g_login_done = (info->ResultCode == 0) ? 1 : -1;
 }
 
+// ==================== EOS Connect session refresh ====================
+// EOS Connect ID tokens expire after ~1 hour. Without a refresh every P2P call starts
+// failing with EOS_InvalidAuth and the game drops. EOS warns ~10 minutes before expiry
+// (AuthExpiration); we then fetch a fresh Steam EncryptedAppTicket in a helper process
+// and call EOS_Connect_Login again, which keeps the same ProductUserId.
+static char g_steam_path[1024] = {0};
+static int g_auth_ok = 1;              // 0 once EOS reports our session as invalid
+static int g_relogin_wanted = 0;
+static int g_relogin_inflight = 0;
+static double g_relogin_started = 0.0;
+static double g_relogin_next_try = 0.0;
+static pid_t g_ticket_pid = 0;
+static int g_ticket_fd = -1;
+static uint8_t g_ticket_buf[4 + 1024];
+static size_t g_ticket_got = 0;
+static char g_hex_ticket[2049] = {0};
+
+static void request_relogin(const char* why) {
+    if (g_relogin_wanted || g_relogin_inflight) return;
+    printf("[EOS] %s -> refreshing login with a new Steam ticket\n", why);
+    g_relogin_wanted = 1;
+}
+
 static void on_connect_login(const EOS_Connect_LoginCallbackInfo* info) {
-    printf("[EOS] Connect_Login: %s (%d)\n", pEOS_EResult_ToString(info->ResultCode), info->ResultCode);
+    int relogin = info->ClientData != NULL;
+    printf("[EOS] Connect_Login%s: %s (%d)\n", relogin ? " (refresh)" : "",
+           pEOS_EResult_ToString(info->ResultCode), info->ResultCode);
     if (info->ResultCode == 0) {
         g_my_puid = info->LocalUserId;
         g_login_done = 1;
-    } else if (info->ResultCode == 3 && info->ContinuanceToken) {
+        if (relogin) {
+            char pstr[128] = {0}; int32_t plen = sizeof(pstr);
+            pEOS_ProductUserId_ToString(g_my_puid, pstr, &plen);
+            if (g_my_puid_str[0] && strcmp(pstr, g_my_puid_str) != 0)
+                printf("[EOS] WARNING: ProductUserId changed %s -> %s\n", g_my_puid_str, pstr);
+            g_auth_ok = 1;
+            g_relogin_inflight = 0;
+            printf("[EOS] Session refreshed; P2P traffic continues\n");
+        }
+    } else if (!relogin && info->ResultCode == 3 && info->ContinuanceToken) {
         EOS_Connect_CreateUserOptions opts = { .ApiVersion = 1, .ContinuanceToken = info->ContinuanceToken };
         pEOS_Connect_CreateUser(g_connect, &opts, NULL, on_create_user);
+    } else if (relogin) {
+        g_relogin_inflight = 0;
+        g_relogin_wanted = 1;
+        g_relogin_next_try = now_sec() + 15.0;
+        printf("[EOS] Login refresh failed; retrying in 15s\n");
     } else {
         g_login_done = -1;
+    }
+}
+
+static void on_auth_expiration(const EOS_Connect_AuthExpirationCallbackInfo* info) {
+    (void)info;
+    request_relogin("Connect auth token expiring soon");
+}
+
+static void on_login_status_changed(const EOS_Connect_LoginStatusChangedCallbackInfo* info) {
+    printf("[EOS] Login status changed %d -> %d\n", info->PreviousStatus, info->CurrentStatus);
+    if (info->CurrentStatus != 2) {
+        g_auth_ok = 0;
+        request_relogin("Logged out of EOS Connect");
+    }
+}
+
+static void eos_login_with_ticket(const uint8_t* ticket, uint32_t len, void* client_data) {
+    uint32_t hexLen = sizeof(g_hex_ticket);
+    memset(g_hex_ticket, 0, sizeof(g_hex_ticket));
+    pEOS_ByteArray_ToString(ticket, len, g_hex_ticket, &hexLen);
+    EOS_Connect_Credentials creds = { .ApiVersion = 1, .Token = g_hex_ticket, .Type = 1 }; // EOS_ECT_STEAM_APP_TICKET
+    EOS_Connect_LoginOptions loginOpts = { .ApiVersion = 2, .Credentials = &creds };
+    pEOS_Connect_Login(g_connect, &loginOpts, client_data, on_connect_login);
+}
+
+// Gets a Steam EncryptedAppTicket and writes [uint32 len][bytes] to outfd.
+// Runs in a short-lived process so Steam sees AppID 289070 exit right away.
+static int steam_ticket_child(const char* steam_path, int outfd) {
+    setenv("SteamAppId", "289070", 1);
+    void* hSteam = dlopen(steam_path, RTLD_NOW);
+    if (!hSteam) { fprintf(stderr, "dlopen steam failed: %s\n", dlerror()); return 1; }
+    fn_SteamAPI_Init SteamAPI_Init = dlsym(hSteam, "SteamAPI_Init");
+    fn_SteamAPI_Shutdown SteamAPI_Shutdown = dlsym(hSteam, "SteamAPI_Shutdown");
+    fn_SteamAPI_RunCallbacks SteamAPI_RunCallbacks = dlsym(hSteam, "SteamAPI_RunCallbacks");
+    fn_SteamAPI_SteamUser_v021 SteamUser = dlsym(hSteam, "SteamAPI_SteamUser_v021");
+    fn_SteamAPI_SteamUtils_v010 SteamUtils = dlsym(hSteam, "SteamAPI_SteamUtils_v010");
+    fn_SteamAPI_ISteamUser_GetSteamID GetSteamID = dlsym(hSteam, "SteamAPI_ISteamUser_GetSteamID");
+    fn_SteamAPI_ISteamUser_RequestEncryptedAppTicket ReqTicket = dlsym(hSteam, "SteamAPI_ISteamUser_RequestEncryptedAppTicket");
+    fn_SteamAPI_ISteamUser_GetEncryptedAppTicket GetTicket = dlsym(hSteam, "SteamAPI_ISteamUser_GetEncryptedAppTicket");
+    fn_SteamAPI_ISteamUtils_IsAPICallCompleted IsAPICallCompleted = dlsym(hSteam, "SteamAPI_ISteamUtils_IsAPICallCompleted");
+    if (!SteamAPI_Init()) { fprintf(stderr, "SteamAPI_Init failed! Is Steam running?\n"); return 1; }
+    void* user = SteamUser();
+    void* utils = SteamUtils();
+    printf("[STEAM] Initialized in helper (SteamID=%llu)\n", (unsigned long long)GetSteamID(user));
+    fflush(stdout);
+    SteamAPICall_t call = ReqTicket(user, NULL, 0);
+    int failed = 0;
+    for (int i = 0; i < 200; i++) {
+        SteamAPI_RunCallbacks();
+        if (IsAPICallCompleted(utils, call, &failed)) break;
+        usleep(50000);
+    }
+    uint8_t tbuf[1024]; uint32_t tlen = 0;
+    if (!GetTicket(user, tbuf, sizeof(tbuf), &tlen)) {
+        fprintf(stderr, "[STEAM] Failed to get EncryptedAppTicket\n");
+        SteamAPI_Shutdown();
+        return 1;
+    }
+    SteamAPI_Shutdown();
+    ssize_t w1 = write(outfd, &tlen, sizeof(tlen));
+    ssize_t w2 = write(outfd, tbuf, tlen);
+    (void)w1; (void)w2;
+    close(outfd);
+    return 0;
+}
+
+extern char** environ;
+
+// Re-exec ourselves as a ticket helper. posix_spawn (not fork) because the EOS SDK
+// has its own threads by now, and fork+dlopen in a threaded process can deadlock.
+static int start_ticket_helper(void) {
+    char self[PATH_MAX]; uint32_t sz = sizeof(self);
+    if (_NSGetExecutablePath(self, &sz) != 0) return -1;
+    int pfd[2];
+    if (pipe(pfd) != 0) return -1;
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, pfd[1], 3);
+    posix_spawn_file_actions_addinherit_np(&fa, STDIN_FILENO);
+    posix_spawn_file_actions_addinherit_np(&fa, STDOUT_FILENO);
+    posix_spawn_file_actions_addinherit_np(&fa, STDERR_FILENO);
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT); // don't leak our sockets
+    char* args[] = { self, "--steam-ticket-helper", g_steam_path, NULL };
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, self, &fa, &attr, args, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    posix_spawnattr_destroy(&attr);
+    close(pfd[1]);
+    if (rc != 0) { close(pfd[0]); return -1; }
+    fcntl(pfd[0], F_SETFL, O_NONBLOCK);
+    g_ticket_pid = pid;
+    g_ticket_fd = pfd[0];
+    g_ticket_got = 0;
+    return 0;
+}
+
+static void relogin_failed(double now, const char* why) {
+    fprintf(stderr, "[EOS] Login refresh failed: %s; retrying in 15s\n", why);
+    g_relogin_inflight = 0;
+    g_relogin_wanted = 1;
+    g_relogin_next_try = now + 15.0;
+}
+
+// Called every main-loop iteration; never blocks.
+static void pump_relogin(double now) {
+    if (g_ticket_fd >= 0) {
+        int done = 0;
+        for (;;) {
+            if (g_ticket_got == sizeof(g_ticket_buf)) { done = 1; break; }
+            ssize_t n = read(g_ticket_fd, g_ticket_buf + g_ticket_got, sizeof(g_ticket_buf) - g_ticket_got);
+            if (n > 0) { g_ticket_got += (size_t)n; continue; }
+            if (n == 0) { done = 1; break; }
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            done = 1; break;
+        }
+        if (!done && now - g_relogin_started < 30.0) return;  // still waiting on Steam
+        if (!done) kill(g_ticket_pid, SIGKILL);
+        close(g_ticket_fd);
+        g_ticket_fd = -1;
+        int st = 0;
+        waitpid(g_ticket_pid, &st, 0);
+        g_ticket_pid = 0;
+        uint32_t tlen = 0;
+        if (g_ticket_got >= 4) memcpy(&tlen, g_ticket_buf, 4);
+        if (!done) { relogin_failed(now, "Steam ticket helper timed out"); return; }
+        if (tlen == 0 || tlen > 1024 || g_ticket_got < 4 + (size_t)tlen) {
+            relogin_failed(now, "no Steam ticket (is Steam still running?)");
+            return;
+        }
+        printf("[STEAM] Got fresh %u-byte EncryptedAppTicket\n", tlen);
+        eos_login_with_ticket(g_ticket_buf + 4, tlen, (void*)1);
+        return;
+    }
+    if (g_relogin_inflight && now - g_relogin_started > 60.0) {
+        relogin_failed(now, "no answer from EOS");
+        return;
+    }
+    if (g_relogin_wanted && !g_relogin_inflight && now >= g_relogin_next_try) {
+        g_relogin_wanted = 0;
+        g_relogin_inflight = 1;
+        g_relogin_started = now;
+        if (start_ticket_helper() != 0) relogin_failed(now, "could not start Steam ticket helper");
     }
 }
 
@@ -967,6 +1188,8 @@ static void print_usage(const char* prog) {
 
 // ==================== Main ====================
 int main(int argc, char** argv) {
+    if (argc == 3 && strcmp(argv[1], "--steam-ticket-helper") == 0)
+        return steam_ticket_child(argv[2], 3);
     const char* cmd = NULL;
     const char* join_code = NULL;
     const char* cli_civ6_dir = NULL;
@@ -1011,6 +1234,7 @@ int main(int argc, char** argv) {
     char steam_path[1024], eos_path[1024];
     snprintf(steam_path, sizeof(steam_path), "%s/libsteam_api.dylib", macos_dir);
     snprintf(eos_path, sizeof(eos_path), "%s/libEOSSDK-Mac-Shipping.dylib", macos_dir);
+    snprintf(g_steam_path, sizeof(g_steam_path), "%s", steam_path);
     if (access(steam_path, R_OK) != 0 || access(eos_path, R_OK) != 0) {
         fprintf(stderr, "Could not find Civ VI dylibs in:\n  %s\n"
                         "Set CIV6_MACOS_DIR or pass --civ6-dir /path/to/Civ6.app/Contents/MacOS\n",
@@ -1026,42 +1250,7 @@ int main(int argc, char** argv) {
     if (pid < 0) { perror("fork"); return 1; }
     if (pid == 0) {
         close(pfd[0]);
-        setenv("SteamAppId", "289070", 1);
-        void* hSteam = dlopen(steam_path, RTLD_NOW);
-        if (!hSteam) { fprintf(stderr, "dlopen steam failed: %s\n", dlerror()); _exit(1); }
-        fn_SteamAPI_Init SteamAPI_Init = dlsym(hSteam, "SteamAPI_Init");
-        fn_SteamAPI_Shutdown SteamAPI_Shutdown = dlsym(hSteam, "SteamAPI_Shutdown");
-        fn_SteamAPI_RunCallbacks SteamAPI_RunCallbacks = dlsym(hSteam, "SteamAPI_RunCallbacks");
-        fn_SteamAPI_SteamUser_v021 SteamUser = dlsym(hSteam, "SteamAPI_SteamUser_v021");
-        fn_SteamAPI_SteamUtils_v010 SteamUtils = dlsym(hSteam, "SteamAPI_SteamUtils_v010");
-        fn_SteamAPI_ISteamUser_GetSteamID GetSteamID = dlsym(hSteam, "SteamAPI_ISteamUser_GetSteamID");
-        fn_SteamAPI_ISteamUser_RequestEncryptedAppTicket ReqTicket = dlsym(hSteam, "SteamAPI_ISteamUser_RequestEncryptedAppTicket");
-        fn_SteamAPI_ISteamUser_GetEncryptedAppTicket GetTicket = dlsym(hSteam, "SteamAPI_ISteamUser_GetEncryptedAppTicket");
-        fn_SteamAPI_ISteamUtils_IsAPICallCompleted IsAPICallCompleted = dlsym(hSteam, "SteamAPI_ISteamUtils_IsAPICallCompleted");
-        if (!SteamAPI_Init()) { fprintf(stderr, "SteamAPI_Init failed! Is Steam running?\n"); _exit(1); }
-        void* user = SteamUser();
-        void* utils = SteamUtils();
-        printf("[STEAM] Initialized in helper (SteamID=%llu)\n", (unsigned long long)GetSteamID(user));
-        fflush(stdout);
-        SteamAPICall_t call = ReqTicket(user, NULL, 0);
-        int failed = 0;
-        for (int i = 0; i < 200; i++) {
-            SteamAPI_RunCallbacks();
-            if (IsAPICallCompleted(utils, call, &failed)) break;
-            usleep(50000);
-        }
-        uint8_t tbuf[1024]; uint32_t tlen = 0;
-        if (!GetTicket(user, tbuf, sizeof(tbuf), &tlen)) {
-            fprintf(stderr, "[STEAM] Failed to get EncryptedAppTicket\n");
-            SteamAPI_Shutdown();
-            _exit(1);
-        }
-        SteamAPI_Shutdown();
-        ssize_t w1 = write(pfd[1], &tlen, sizeof(tlen));
-        ssize_t w2 = write(pfd[1], tbuf, tlen);
-        (void)w1; (void)w2;
-        close(pfd[1]);
-        _exit(0);
+        _exit(steam_ticket_child(steam_path, pfd[1]));
     }
     close(pfd[1]);
     uint8_t ticket[1024]; uint32_t ticketLen = 0;
@@ -1095,6 +1284,7 @@ int main(int argc, char** argv) {
     LOAD(EOS_P2P_SendPacket); LOAD(EOS_P2P_GetNextReceivedPacketSize); LOAD(EOS_P2P_ReceivePacket);
     LOAD(EOS_P2P_AcceptConnection); LOAD(EOS_P2P_AddNotifyPeerConnectionRequest);
     LOAD(EOS_P2P_AddNotifyPeerConnectionClosed); LOAD(EOS_P2P_CloseConnection);
+    LOAD(EOS_Connect_AddNotifyAuthExpiration); LOAD(EOS_Connect_AddNotifyLoginStatusChanged);
 
     EOS_InitializeOptions initOpts = {
         .ApiVersion = 4,
@@ -1122,11 +1312,11 @@ int main(int argc, char** argv) {
     g_lobby = pEOS_Platform_GetLobbyInterface(g_plat);
     g_p2p = pEOS_Platform_GetP2PInterface(g_plat);
 
-    char hexTicket[2049] = {0}; uint32_t hexLen = sizeof(hexTicket);
-    pEOS_ByteArray_ToString(ticket, ticketLen, hexTicket, &hexLen);
-    EOS_Connect_Credentials creds = { .ApiVersion = 1, .Token = hexTicket, .Type = 1 };
-    EOS_Connect_LoginOptions loginOpts = { .ApiVersion = 2, .Credentials = &creds };
-    pEOS_Connect_Login(g_connect, &loginOpts, NULL, on_connect_login);
+    EOS_Connect_AddNotifyAuthExpirationOptions expOpts = { .ApiVersion = 1 };
+    pEOS_Connect_AddNotifyAuthExpiration(g_connect, &expOpts, NULL, on_auth_expiration);
+    EOS_Connect_AddNotifyLoginStatusChangedOptions lscOpts = { .ApiVersion = 1 };
+    pEOS_Connect_AddNotifyLoginStatusChanged(g_connect, &lscOpts, NULL, on_login_status_changed);
+    eos_login_with_ticket(ticket, ticketLen, NULL);
 
     for (int i = 0; i < 300 && g_login_done == 0; i++) {
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
@@ -1307,6 +1497,7 @@ int main(int argc, char** argv) {
 
         // 0) Watch Civ6_Exe_Child's UDP 62056 socket so we bind AFTER Civ VI (and release when it closes)
         double now = now_sec();
+        pump_relogin(now);
         if (now - last_fd_check >= (g_civ_has_62056 ? 0.1 : 0.002)) {
             last_fd_check = now;
             int has = civ6_holds_udp_62056();
@@ -1416,10 +1607,16 @@ int main(int argc, char** argv) {
         }
 
         // 3) Poll EOS P2P incoming packets (routed per sender PUID)
-        for (int iter = 0; iter < 64; iter++) {
+        for (int iter = 0; g_auth_ok && iter < 64; iter++) {
             uint32_t nextSize = 0;
             EOS_P2P_GetNextReceivedPacketSizeOptions szOpts = { .ApiVersion = 2, .LocalUserId = g_my_puid };
-            if (pEOS_P2P_GetNextReceivedPacketSize(g_p2p, &szOpts, &nextSize) != 0 || nextSize == 0) break;
+            EOS_EResult szr = pEOS_P2P_GetNextReceivedPacketSize(g_p2p, &szOpts, &nextSize);
+            if (szr == EOS_RESULT_INVALID_AUTH) {
+                g_auth_ok = 0;
+                request_relogin("EOS session invalid (EOS_InvalidAuth)");
+                break;
+            }
+            if (szr != 0 || nextSize == 0) break;
             EOS_P2P_ReceivePacketOptions rOpts = {
                 .ApiVersion = 2, .LocalUserId = g_my_puid, .MaxDataSizeBytes = sizeof(eos_buf)
             };
@@ -1488,7 +1685,7 @@ int main(int argc, char** argv) {
         // 4) Periodic EOS transport keepalive ping ('S','P') every 2s per active peer
         for (int si = 0; si < MAX_PEERS; si++) {
             PeerSlot* slot = &g_peers[si];
-            if (slot->used && (slot->eos_connected || slot->eos_connecting) && now - slot->last_ping_time >= 2.0) {
+            if (g_auth_ok && slot->used && (slot->eos_connected || slot->eos_connecting) && now - slot->last_ping_time >= 2.0) {
                 uint8_t ping[2] = {'S', 'P'};
                 eos_send_raw(slot->puid, ping, 2);
                 slot->last_ping_time = now;
